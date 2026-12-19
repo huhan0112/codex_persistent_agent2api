@@ -6,3 +6,4 @@ pinned_account.json
 order.json
 config.json
 prototype/
+watchdog.py
