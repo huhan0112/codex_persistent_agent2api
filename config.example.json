@@ -1,0 +1,8 @@
+{
+  "proxyPort": 3070,
+  "gatewayPort": 3065,
+  "outboundProxy": "http://127.0.0.1:7890",
+  "agent2apiExe": "C://Program Files//Agent2API//agent2api.exe",
+  "agent2apiKey": "",
+  "nodeDir": "C://Program Files//nodejs"
+}

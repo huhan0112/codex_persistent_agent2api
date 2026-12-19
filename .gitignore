@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.log
+*.bak*
+pinned_account.json
+order.json
+config.json
+prototype/
