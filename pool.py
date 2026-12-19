@@ -39,7 +39,8 @@ import urllib.error
 import urllib.request
 import webbrowser
 
-BASE = os.path.dirname(os.path.abspath(__file__))
+BASE = (os.path.dirname(os.path.abspath(sys.executable))
+        if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__)))
 LOG_PATH = os.path.join(BASE, "pool.log")
 PYTHON = sys.executable
 MUTEX_NAME = "Local\\Agent2PoolSupervisor_v1"

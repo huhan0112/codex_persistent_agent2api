@@ -41,6 +41,8 @@
 |---|---|
 | `proxy.py` | 核心：3070 HTTP 代理 + 选号/粘性/固定/顺位/预热/冻结探测 + 内嵌看板（v1.4） |
 | `pool.py` | 统一守护/启动器：自动找 Python、Node、Agent2API；`--open` / `--status` / `--check` |
+| `desktop_app.py` | 桌面 App（原生 Win32 + GDI+）：一个窗口呈现整个看板，进程内嵌代理并守护 Agent2API |
+| `apptest.py` / `cap.py` | 桌面 App 的自动化测试辅助（模拟点击/滚轮、窗口截图） |
 | `dump_accounts.js` | 用 `~/.agent2api/account.key` 解密 DB 里的账号行（AES-256-GCM），输出 JSON 给 `proxy.py` |
 | `start-pool.bat` | 双击入口：自动定位 Python 后运行 `pool.py --open` |
 | `start-proxy.bat` | 只单独启动 3070 代理（调试用；需要 Agent2API 已在跑） |
@@ -95,6 +97,26 @@ Content-Type: application/json
 ```
 
 > Codex CLI / 桌面端的 provider 配置把 base_url 指向 3070 即可；请求体字节原样透传，`reasoning.context=all_turns`、`prompt_cache_key` 等不会丢。
+
+### 4.1 桌面 App（推荐）：CodexPool.exe
+
+不想开浏览器的话，直接用桌面 App——它是纯原生 Win32 + GDI+ 窗口（非网页壳），把看板、告警、顺位编辑、固定/预热/刷新全部搬进了同一个窗口：
+
+- **双击 `CodexPool.exe`** 即可：进程内启动 3070 号池代理 + 自动拉起并守护 Agent2API（3065）。
+- 关闭窗口只停掉**自己启动**的服务：若 3070/3065 已有实例在跑，App 会直接复用、退出时不杀它们。
+- 窗口内可直接操作：切换排序（按周额度/按顺位）、点 `#n` 编辑消耗顺位、▲▼ 微调、固定/取消固定、预热、刷新号池、关闭告警、请求日志筛选。
+- 端口/路径等仍读同目录 `config.json`（见第 5 节）；`pinned_account.json` / `order.json` 也写在 exe 同目录。
+- 运行日志在 exe 同目录 `proxy.log`。
+
+自行重新打包（本机装有 Python + PyInstaller）：
+
+```powershell
+pip install pyinstaller
+python -m PyInstaller --noconfirm --clean --onefile --noconsole --name CodexPool --add-data "dump_accounts.js;." desktop_app.py
+# 产物：dist\CodexPool.exe
+```
+
+源码方式直接跑：`python desktop_app.py`（可用 `PROXY_PORT` 环境变量换端口测试）。
 
 ---
 
@@ -262,5 +284,6 @@ curl -X POST http://127.0.0.1:3070/api/refresh
 
 ## 11. 版本
 
+- **v1.5**：新增桌面 App `desktop_app.py`（原生 Win32 + GDI+ 抗锯齿，单窗口看板 + 进程内代理 + Agent2API 守护，单实例互斥，可 PyInstaller 打包成 `CodexPool.exe`）；`proxy.py` 修复 frozen exe 下 node 输出 GBK 解码崩溃。
 - **v1.4**：`/api/order` 消耗顺位接口与看板顺位编辑（▲▼ / 点击 `#n` 输入 / 轮询-顺位模式切换）；`/api/pin` 固定账号 + 冻结兜底 + 60s 恢复切回；`/api/warmup` 5h 预热；`/api/refresh` 刷新号池；白底看板；`pool.py` 统一守护支持跨机自动探测与 `config.json`。
 - **v1.3**：固定账号、5h 预热、剩余额度口径、刷新接口。

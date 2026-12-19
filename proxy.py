@@ -130,7 +130,7 @@ def load_accounts(force=False):
             json.dump(rows, f)
             tmp = f.name
         env = dict(os.environ, RAW_ROWS_FILE=tmp)
-        out = subprocess.run(["node", str(NODE_DUMP)], capture_output=True, text=True, env=env, timeout=30)
+        out = subprocess.run(["node", str(NODE_DUMP)], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=30)
         os.unlink(tmp)
         if out.returncode != 0:
             _accounts_error = "解密输出失败: " + out.stderr.strip()[:200]
@@ -175,6 +175,7 @@ def load_accounts(force=False):
                     json.dump(dis_rows, f)
                     tmp = f.name
                 out2 = subprocess.run(["node", str(NODE_DUMP)], capture_output=True, text=True,
+                                      encoding="utf-8", errors="replace",
                                       env=dict(os.environ, RAW_ROWS_FILE=tmp), timeout=30)
                 os.unlink(tmp)
                 for a in json.loads(out2.stdout or "[]"):
@@ -1865,7 +1866,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <a href="#logs" data-nav="logs"><svg class="ic"><use href="#i-list"/></svg>请求日志</a>
     </nav>
     <div class="sidebar-foot">
-      <div class="svc-row"><span><span class="dot" id="connDot"></span>代理 3070</span><b id="connState">—</b></div>
+      <div class="svc-row"><span><span class="dot" id="connDot"></span>代理 <span id="connPort">3070</span></span><b id="connState">—</b></div>
+      <div class="svc-row" id="gwRow" style="display:none"><span><span class="dot gray" id="gwDot"></span>Agent2API <span id="gwPort">3065</span></span><b id="gwState">—</b></div>
       <div class="svc-row"><span><span class="dot warn"></span>冻结账号</span><b id="sbFrozen">—</b></div>
       <div class="ver-line"><span id="sbVer">—</span><span id="sbUptime">—</span></div>
     </div>
@@ -2405,6 +2407,15 @@ function setConn(ok) {
   const s = $('connState');
   if (s) s.textContent = ok ? '在线' : '离线';
 }
+/* desktop app bridge: gateway row in the sidebar footer (only shown when driven by the app shell) */
+window.__cpSetGw = function (text, level, port) {
+  const row = $('gwRow'); if (!row) return;
+  row.style.display = '';
+  const st = $('gwState'); if (st) st.textContent = text;
+  const pt = $('gwPort'); if (pt && port) pt.textContent = port;
+  const d = $('gwDot');
+  if (d) d.className = 'dot ' + (level === 'ok' ? '' : level === 'warn' ? 'warn' : level === 'info' ? 'blue' : 'red');
+};
 function render() {
   if (!state) return;
   renderPinned();
@@ -2412,6 +2423,8 @@ function render() {
   renderKpis();
   renderAccounts();
   renderLogs();
+  const _lp = String(state.listen || '').split(':').pop();
+  if (_lp) { const cp = $('connPort'); if (cp) cp.textContent = _lp; }
   $('sbUptime').textContent = '已运行 ' + fmtDur(state.uptimeSec);
   $('sbVer').textContent = 'v' + esc(state.version || '');
   $('snapTime').textContent = new Date(lastTs || Date.now()).toTimeString().slice(0, 8);

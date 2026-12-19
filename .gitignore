@@ -7,3 +7,6 @@ order.json
 config.json
 prototype/
 watchdog.py
+build/
+dist/
+*.spec
