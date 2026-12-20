@@ -62,7 +62,7 @@ Windows 10/11，并准备：
 1. **Agent2API**：已安装（默认 `C:\Program Files\Agent2API\agent2api.exe`），并且至少登录/启用了一个 Codex 账号，生成了
    - `%USERPROFILE%\.agent2api\agent2api.db`
    - `%USERPROFILE%\.agent2api\account.key`
-2. **Python 3.10+**：`py -3` 或 `python` 在 PATH 中；**用 WorkBuddy 时可直接用其内置 Python**（`%USERPROFILE%\.workbuddy\binaries\python\versions\*\python.exe`）。
+2. **Python 3.10+**：仅**源码方式**需要（`py -3` 或 `python` 在 PATH 中）；**exe 方式免装 Python**。用 WorkBuddy 时可直接用其内置 Python（`%USERPROFILE%\.workbuddy\binaries\python\versions\*\python.exe`）。
 3. **Node.js 18+**：默认路径 `C:\Program Files\nodejs\node.exe`，或已加入 PATH；用于解密账号库。
 4. **可用的 HTTP 出口代理**：默认 `http://127.0.0.1:7890`（Clash 等）；端口不同就写进 `config.json` 的 `outboundProxy`。
 5. 端口 `3065`、`3070` 未被占用（可按第 5 节改端口）。
@@ -73,7 +73,14 @@ Windows 10/11，并准备：
 
 ## 4. 快速开始
 
-```powershell
+**方式 A · 零安装（推荐，换机部署用这条）**：到 [Releases · v1.5](https://github.com/huhan0112/codex_persistent_agent2api/releases/tag/v1.5)
+下载 `CodexPool.exe` 和 `node.exe` 放到**同一个目录**（目标机已装 Node.js 就不用下 node.exe），双击 `CodexPool.exe` 即可——
+进程内启动 3070 号池代理 + 自动拉起守护 Agent2API，不用装 Python，也不用 clone 仓库。
+需要改端口/出口代理时才建 `config.json`（第 5 节）；运行日志、`pinned_account.json`、`order.json`、`usage_stats.json` 都生成在 exe 同目录。
+
+**方式 B · 源码**：
+
+```text
 git clone https://github.com/huhan0112/codex_persistent_agent2api.git
 cd codex_persistent_agent2api
 ```

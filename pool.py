@@ -107,7 +107,8 @@ def _find_node_dir() -> str | None:
     node = shutil.which("node")
     if node:
         return os.path.dirname(node)
-    cands = [CONFIG.get("nodeDir"), os.environ.get("NODE_DIR")]
+    base = os.path.dirname(os.path.abspath(sys.executable)) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
+    cands = [CONFIG.get("nodeDir"), os.environ.get("NODE_DIR"), base, os.path.join(base, "node")]
     pf = os.environ.get("ProgramFiles", r"C:\Program Files")
     pfx86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
     cands += [os.path.join(pf, "nodejs"), os.path.join(pfx86, "nodejs"), r"C:\Program Files\nodejs"]
