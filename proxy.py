@@ -43,7 +43,7 @@ PIN_PROBE_INTERVAL = int(os.environ.get("PIN_PROBE_INTERVAL", "60"))  # seconds:
 HOME = pathlib.Path(os.path.expanduser("~"))
 DB_PATH = HOME / ".agent2api" / "agent2api.db"
 NODE_DUMP = pathlib.Path(__file__).with_name("dump_accounts.js")
-VERSION = "1.4"
+VERSION = "1.5"
 
 STARTED_AT = time.time()
 
@@ -77,6 +77,135 @@ _acct_lock = threading.Lock()
 _acct_stats = {}  # email -> {hits, ok, err, rot, last_ts, last_status, last_ms}
 
 _logged_keys = False
+
+# ---------------------------------------------------------------- usage stats (persisted per day)
+STATS_FILE = pathlib.Path(__file__).with_name("usage_stats.json")
+STATS_KEEP_DAYS = 180
+_stats_lock = threading.Lock()
+_stats_dirty = False
+_stats_flush_started = False
+
+
+def _new_day_stats():
+    return {"requests": 0, "ok": 0, "fail": 0, "warmup": 0,
+            "tokensIn": 0, "tokensOut": 0, "tokensCached": 0,
+            "durMs": 0.0, "bytes": 0, "byModel": {}, "byAccount": {}}
+
+
+_stats = {"days": {}, "total": _new_day_stats()}
+
+
+def stats_load():
+    """(Re)load persisted usage stats from STATS_FILE (tolerates missing/corrupt file)."""
+    global _stats, _stats_dirty
+    with _stats_lock:
+        data = None
+        try:
+            if STATS_FILE.exists():
+                data = json.loads(STATS_FILE.read_text(encoding="utf-8"))
+        except Exception as e:
+            log(f"usage_stats load failed: {type(e).__name__}: {e}")
+            data = None
+        days = {}
+        if isinstance(data, dict) and isinstance(data.get("days"), dict):
+            for k, v in data["days"].items():
+                if not isinstance(v, dict):
+                    continue
+                base = _new_day_stats()
+                for kk, vv in v.items():
+                    if kk in base and not isinstance(base[kk], dict):
+                        base[kk] = vv
+                for sub in ("byModel", "byAccount"):
+                    if isinstance(v.get(sub), dict):
+                        base[sub] = v[sub]
+                days[str(k)[:10]] = base
+        total = data.get("total") if isinstance(data, dict) else None
+        if not isinstance(total, dict):
+            total = _new_day_stats()
+        _stats = {"days": days, "total": total}
+        _stats_dirty = False
+
+
+def _bump(bucket, ev, ok):
+    tok = ev.get("tokens") or {}
+    tin = int(tok.get("input") or 0)
+    tout = int(tok.get("output") or 0)
+    bucket["requests"] += 1
+    bucket["ok"] += ok
+    bucket["fail"] += 1 - ok
+    bucket["warmup"] += 1 if ev.get("warmup") else 0
+    bucket["tokensIn"] += tin
+    bucket["tokensOut"] += tout
+    bucket["tokensCached"] += int(tok.get("cached") or 0)
+    bucket["durMs"] += float(ev.get("durMs") or 0)
+    bucket["bytes"] += int(ev.get("bytes") or 0)
+    m = bucket["byModel"].setdefault(str(ev.get("model") or "?"), {"requests": 0, "ok": 0, "tokensIn": 0, "tokensOut": 0})
+    m["requests"] += 1
+    m["ok"] += ok
+    m["tokensIn"] += tin
+    m["tokensOut"] += tout
+    a = bucket["byAccount"].setdefault(str(ev.get("account") or "-"), {"requests": 0, "ok": 0, "tokensIn": 0, "tokensOut": 0})
+    a["requests"] += 1
+    a["ok"] += ok
+    a["tokensIn"] += tin
+    a["tokensOut"] += tout
+
+
+def _record_stats(ev):
+    global _stats_dirty, _stats_flush_started
+    try:
+        day = time.strftime("%Y-%m-%d", time.localtime(ev.get("ts") or time.time()))
+        ok = 1 if ev.get("status") == 200 else 0
+        with _stats_lock:
+            _bump(_stats["days"].setdefault(day, _new_day_stats()), ev, ok)
+            _bump(_stats["total"], ev, ok)
+            _stats_dirty = True
+            if not _stats_flush_started:
+                _stats_flush_started = True
+                threading.Thread(target=_stats_flush_loop, daemon=True).start()
+    except Exception as e:
+        try:
+            log(f"usage_stats record failed: {type(e).__name__}: {e}")
+        except Exception:
+            pass
+
+
+def _stats_flush_loop():
+    global _stats_dirty
+    while True:
+        time.sleep(15)
+        try:
+            with _stats_lock:
+                if not _stats_dirty:
+                    continue
+                days = sorted(_stats["days"])
+                if len(days) > STATS_KEEP_DAYS:
+                    for d in days[:-STATS_KEEP_DAYS]:
+                        _stats["days"].pop(d, None)
+                snap = json.dumps(_stats, ensure_ascii=False)
+                _stats_dirty = False
+            tmp = STATS_FILE.with_suffix(".json.tmp")
+            tmp.write_text(snap, encoding="utf-8")
+            os.replace(str(tmp), str(STATS_FILE))
+        except Exception as e:
+            try:
+                log(f"usage_stats flush failed: {type(e).__name__}: {e}")
+            except Exception:
+                pass
+
+
+def usage_stats_view():
+    today = time.strftime("%Y-%m-%d")
+    with _stats_lock:
+        names = sorted(_stats["days"])[-14:]
+        days = []
+        for d in names:
+            row = {"date": d}
+            row.update(_stats["days"][d])
+            days.append(row)
+        return {"today": dict(_stats["days"].get(today) or _new_day_stats()),
+                "days": days, "total": dict(_stats["total"])}
+
 
 
 def log(*a):
@@ -878,6 +1007,7 @@ def add_event(ev):
         _seq += 1
         ev["id"] = _seq
         _events.append(ev)
+    _record_stats(ev)
 
 
 def _extract_last_usage(text):
@@ -1219,6 +1349,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "usageIntervalSec": USAGE_INTERVAL, "freezeProbeSec": FREEZE_PROBE_INTERVAL,
             "events": events[:250],
             "statsInBuffer": {"total": len(events), "ok": ok},
+            "usageStats": usage_stats_view(),
         }
 
     def do_POST(self):
@@ -1643,6 +1774,19 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .kpi .k-sub b{color:var(--text);font-weight:500}
   .kpi.accent-line::before{content:"";position:absolute;left:15px;right:15px;top:-1px;height:2px;border-radius:2px;background:linear-gradient(90deg,#22C55E,transparent)}
   .kpi.blue-line::before{content:"";position:absolute;left:15px;right:15px;top:-1px;height:2px;border-radius:2px;background:linear-gradient(90deg,#2563EB,transparent)}
+  /* usage stats */
+  .usage-grid{display:grid;grid-template-columns:minmax(230px,320px) 1fr;gap:16px;align-items:stretch}
+  .usage-sum{display:flex;flex-direction:column;gap:6px;background:#FFFFFF;border:1px solid var(--line-soft);border-radius:var(--radius);padding:12px 15px;box-shadow:var(--shadow)}
+  .u-row{display:flex;justify-content:space-between;align-items:baseline;font-size:12.5px;color:var(--muted)}
+  .u-row b{color:var(--text);font-weight:500;font-family:var(--mono);font-variant-numeric:tabular-nums}
+  .u-row.total{border-top:1px dashed var(--line-soft);padding-top:7px;margin-top:2px}
+  .usage-days{display:flex;align-items:flex-end;gap:7px;height:132px;background:#FFFFFF;border:1px solid var(--line-soft);border-radius:var(--radius);padding:14px 16px 8px;box-shadow:var(--shadow)}
+  .usage-day{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:5px;min-width:0;height:100%}
+  .usage-day .bar{width:100%;max-width:30px;border-radius:4px;background:linear-gradient(180deg,#34D399,#16A34A)}
+  .usage-day.today .bar{background:linear-gradient(180deg,#60A5FA,#2563EB)}
+  .usage-day .d{font-size:9.5px;color:var(--faint);white-space:nowrap}
+  .usage-day.today .d{color:var(--text);font-weight:600}
+  .usage-empty{color:var(--muted);font-size:12.5px;align-self:center;margin:auto}
   .seg{display:flex;gap:3px;margin-top:5px}
   .seg i{height:4px;border-radius:2px;flex:1;background:#E2E8F0;display:block}
   .seg i.ok{background:#22C55E}
@@ -1890,6 +2034,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div id="alertHost"></div>
       <section aria-label="关键指标">
         <div class="kpi-grid" id="kpiHost"></div>
+      </section>
+
+      <section id="usagePanel" class="panel" aria-label="Token 用量统计">
+        <div class="panel-head">
+          <h2><svg class="ic"><use href="#i-coins"/></svg>Token 用量统计 <span class="count-chip">按天累计 · 本机持久化</span></h2>
+        </div>
+        <div class="usage-grid" id="usageHost"></div>
       </section>
 
       <section id="pool" class="panel" aria-label="号池账号">
@@ -2164,6 +2315,35 @@ function renderKpis() {
     </div>`;
 }
 
+function renderStats() {
+  const host = $('usageHost');
+  if (!host) return;
+  const s = state.usageStats || {};
+  const t = s.today || {}, tot = s.total || {};
+  const days = s.days || [];
+  const now = new Date(), pad = n => String(n).padStart(2, '0');
+  const todayKey = now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate());
+  const vmax = Math.max(1, ...days.map(d => (d.tokensIn || 0) + (d.tokensOut || 0)));
+  const bars = days.length ? days.map(d => {
+    const v = (d.tokensIn || 0) + (d.tokensOut || 0);
+    const h = Math.max(3, Math.round(v / vmax * 88));
+    const isT = d.date === todayKey;
+    return `<div class="usage-day${isT ? ' today' : ''}" title="${d.date} · ${fmtTok(v)} tok · ${d.requests || 0} 次">
+      <span class="bar" style="height:${h}px"></span><span class="d">${d.date.slice(5)}</span></div>`;
+  }).join('') : '<div class="usage-empty">暂无数据 · 收到请求后开始按天统计（历史数据保存在 usage_stats.json，重启不丢）</div>';
+  host.innerHTML = `
+    <div class="usage-sum">
+      <div class="u-row"><span>今日请求</span><b>${t.requests || 0}</b></div>
+      <div class="u-row"><span>成功 / 失败</span><b>${t.ok || 0} / ${t.fail || 0}</b></div>
+      <div class="u-row"><span>今日输入</span><b>${fmtTok(t.tokensIn || 0)}</b></div>
+      <div class="u-row"><span>今日输出</span><b>${fmtTok(t.tokensOut || 0)}</b></div>
+      <div class="u-row"><span>缓存命中</span><b>${fmtTok(t.tokensCached || 0)}</b></div>
+      <div class="u-row total"><span>累计 tokens</span><b>${fmtTok((tot.tokensIn || 0) + (tot.tokensOut || 0))}</b></div>
+      <div class="u-row total"><span>累计请求</span><b>${tot.requests || 0}</b></div>
+    </div>
+    <div class="usage-days">${bars}</div>`;
+}
+
 /* ---------- accounts ---------- */
 function quotalBlock(kind, u) {
   const is5 = kind === '5h';
@@ -2421,6 +2601,7 @@ function render() {
   renderPinned();
   renderAlerts();
   renderKpis();
+  renderStats();
   renderAccounts();
   renderLogs();
   const _lp = String(state.listen || '').split(':').pop();

@@ -61,6 +61,8 @@ import proxy  # noqa: E402
 proxy.NODE_DUMP = pathlib.Path(RES_DIR) / "dump_accounts.js"
 proxy.PIN_FILE = pathlib.Path(APP_DIR) / "pinned_account.json"
 proxy.ORDER_FILE = pathlib.Path(APP_DIR) / "order.json"
+proxy.STATS_FILE = pathlib.Path(APP_DIR) / "usage_stats.json"
+proxy.stats_load()
 
 PROXY_PORT = proxy.LISTEN_PORT
 GW_PORT = pool.GATEWAY_PORT
@@ -1638,6 +1640,57 @@ class AppUI:
             self.btn(dc, acx + w1 + S(6), cy - bh2 // 2, w2, bh2, "固定", "pin", email, style="ghost", radius=7, fs=11.5)
         return ch
 
+    def draw_usage_stats(self, dc, x, y, w, hwnd):
+        """Historical per-day token usage card (data from proxy persisted usage_stats.json)."""
+        st = STATUS["state"] or {}
+        us = st.get("usageStats") or {}
+        h = S(118)
+        fill_round(dc, x, y, w, h, C_PANEL, 12, border=C_LINE)
+        text(dc, "Token 用量统计", x + S(16), y + S(10), S(220), S(20), C_TEXT, F(13, True))
+        text(dc, "按天累计 · 本机持久化", x + w - S(166), y + S(13), S(150), S(16), C_FAINT, F(10),
+             DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+        today = us.get("today") or {}
+        tot = us.get("total") or {}
+        days = us.get("days") or []
+        rows = [("今日请求", str(today.get("requests") or 0)),
+                ("成功 / 失败", f"{today.get('ok') or 0} / {today.get('fail') or 0}"),
+                ("今日输入 / 输出", f"{fmt_tok(today.get('tokensIn'))} / {fmt_tok(today.get('tokensOut'))}"),
+                ("累计 tokens", fmt_tok((tot.get("tokensIn") or 0) + (tot.get("tokensOut") or 0)))]
+        ry = y + S(38)
+        for label, val in rows:
+            text(dc, label, x + S(16), ry, S(150), S(16), C_MUTED, F(10.5))
+            text(dc, val, x + S(16), ry, S(190), S(16), C_TEXT2, F(11, True),
+                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+            ry += S(19)
+        cx0 = x + S(230)
+        cx1 = x + w - S(20)
+        if not days:
+            text(dc, "暂无数据 · 收到请求后开始按天统计（重启不丢，存 usage_stats.json）",
+                 cx0, y + S(20), cx1 - cx0, h - S(36), C_FAINT, F(11),
+                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+            return h
+        vals = [(d.get("tokensIn") or 0) + (d.get("tokensOut") or 0) for d in days]
+        vmax = max(1, max(vals))
+        today_key = time.strftime("%Y-%m-%d")
+        base_y = y + h - S(22)
+        n = len(days)
+        gap = S(6)
+        bw = min(S(20), max(S(4), (cx1 - cx0 - gap * (n - 1)) // n))
+        total_w = bw * n + gap * (n - 1)
+        bx = cx0 + max(0, (cx1 - cx0 - total_w) // 2)
+        for d, v in zip(days, vals):
+            bh = max(S(3), int((h - S(46)) * v / vmax))
+            is_today = d.get("date") == today_key
+            col = C_BLUE if is_today else C_GREEN
+            if v == 0:
+                col = C_TRACK
+            fill_round(dc, bx, base_y - bh, bw, bh, col, 3)
+            text(dc, (d.get("date") or "")[5:], bx - S(6), base_y + S(4), bw + S(12), S(12),
+                 C_BLUE_D if is_today else C_FAINT, F(8.5),
+                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+            bx += bw + gap
+        return h
+
     def draw_overview(self, dc, x, y, w, hwnd, top_clip):
         st = STATUS["state"]
         h = self.draw_pinned(dc, x, y, w, hwnd)
@@ -1647,7 +1700,8 @@ class AppUI:
         if ah:
             y += ah + S(2)
         kh = self.draw_kpis(dc, x, y, w, hwnd)
-        y += kh + S(14)
+        y += kh + S(12)
+        y += self.draw_usage_stats(dc, x, y, w, hwnd) + S(12)
         # accounts header
         ord_accs = ordered_accounts(st)
         ranks_emails = [a["email"] for a in ord_accs]
