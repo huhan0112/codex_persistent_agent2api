@@ -10,3 +10,4 @@ watchdog.py
 build/
 dist/
 *.spec
+usage_stats.json
