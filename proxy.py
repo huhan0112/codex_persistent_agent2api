@@ -1780,13 +1780,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .u-row{display:flex;justify-content:space-between;align-items:baseline;font-size:12.5px;color:var(--muted)}
   .u-row b{color:var(--text);font-weight:500;font-family:var(--mono);font-variant-numeric:tabular-nums}
   .u-row.total{border-top:1px dashed var(--line-soft);padding-top:7px;margin-top:2px}
-  .usage-days{display:flex;align-items:flex-end;gap:7px;height:132px;background:#FFFFFF;border:1px solid var(--line-soft);border-radius:var(--radius);padding:14px 16px 8px;box-shadow:var(--shadow)}
-  .usage-day{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:5px;min-width:0;height:100%}
-  .usage-day .bar{width:100%;max-width:30px;border-radius:4px;background:linear-gradient(180deg,#34D399,#16A34A)}
-  .usage-day.today .bar{background:linear-gradient(180deg,#60A5FA,#2563EB)}
-  .usage-day .d{font-size:9.5px;color:var(--faint);white-space:nowrap}
-  .usage-day.today .d{color:var(--text);font-weight:600}
-  .usage-empty{color:var(--muted);font-size:12.5px;align-self:center;margin:auto}
+  .usage-cal{background:#FFFFFF;border:1px solid var(--line-soft);border-radius:var(--radius);padding:14px 16px 10px;box-shadow:var(--shadow);overflow-x:auto}
+  .cal-inner{min-width:max-content}
+  .cal-months{display:grid;grid-auto-flow:column;grid-auto-columns:14px;font-size:10px;color:var(--muted);height:13px;margin-bottom:3px;white-space:nowrap}
+  .cal-grid{display:grid;grid-auto-flow:column;grid-template-rows:repeat(7,11px);grid-auto-columns:11px;gap:3px}
+  .cal-grid i{width:11px;height:11px;border-radius:2.5px;background:#EBEDF0}
+  .cal-grid i.l1{background:#9BE9A8}
+  .cal-grid i.l2{background:#40C463}
+  .cal-grid i.l3{background:#30A14E}
+  .cal-grid i.l4{background:#216E39}
+  .cal-grid i.fut{visibility:hidden}
+  .cal-foot{display:flex;justify-content:flex-end;align-items:center;gap:4px;font-size:10px;color:var(--muted);margin-top:7px}
+  .cal-foot i{width:10px;height:10px;border-radius:2.5px;display:inline-block}
   .seg{display:flex;gap:3px;margin-top:5px}
   .seg i{height:4px;border-radius:2px;flex:1;background:#E2E8F0;display:block}
   .seg i.ok{background:#22C55E}
@@ -2038,7 +2043,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       <section id="usagePanel" class="panel" aria-label="Token 用量统计">
         <div class="panel-head">
-          <h2><svg class="ic"><use href="#i-coins"/></svg>Token 用量统计 <span class="count-chip">按天累计 · 本机持久化</span></h2>
+          <h2><svg class="ic"><use href="#i-coins"/></svg>Token 用量统计 <span class="count-chip">近 26 周 · 本机持久化</span></h2>
         </div>
         <div class="usage-grid" id="usageHost"></div>
       </section>
@@ -2321,16 +2326,29 @@ function renderStats() {
   const s = state.usageStats || {};
   const t = s.today || {}, tot = s.total || {};
   const days = s.days || [];
-  const now = new Date(), pad = n => String(n).padStart(2, '0');
-  const todayKey = now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate());
+  const pad = n => String(n).padStart(2, '0');
+  const key = dt => dt.getFullYear() + '-' + pad(dt.getMonth() + 1) + '-' + pad(dt.getDate());
+  const byDate = {};
+  days.forEach(d => { byDate[d.date] = d; });
+  const today = new Date(); today.setHours(12, 0, 0, 0);
+  const start = new Date(today); start.setDate(start.getDate() - start.getDay() - 25 * 7); // Sunday, 26 weeks ago
   const vmax = Math.max(1, ...days.map(d => (d.tokensIn || 0) + (d.tokensOut || 0)));
-  const bars = days.length ? days.map(d => {
-    const v = (d.tokensIn || 0) + (d.tokensOut || 0);
-    const h = Math.max(3, Math.round(v / vmax * 88));
-    const isT = d.date === todayKey;
-    return `<div class="usage-day${isT ? ' today' : ''}" title="${d.date} · ${fmtTok(v)} tok · ${d.requests || 0} 次">
-      <span class="bar" style="height:${h}px"></span><span class="d">${d.date.slice(5)}</span></div>`;
-  }).join('') : '<div class="usage-empty">暂无数据 · 收到请求后开始按天统计（历史数据保存在 usage_stats.json，重启不丢）</div>';
+  const lv = v => v <= 0 ? 0 : v <= vmax * 0.25 ? 1 : v <= vmax * 0.5 ? 2 : v <= vmax * 0.75 ? 3 : 4;
+  const MON = ['1月','2月','3月','4月','5月','6月','7月','8月','9月','10月','11月','12月'];
+  let months = '', cells = '', prevM = -1;
+  for (let w = 0; w < 26; w++) {
+    const col = new Date(start); col.setDate(start.getDate() + w * 7);
+    const m = col.getMonth();
+    months += `<span>${m !== prevM ? MON[m] : ''}</span>`;
+    prevM = m;
+    for (let r = 0; r < 7; r++) {
+      const dt = new Date(col); dt.setDate(col.getDate() + r);
+      if (dt > today) { cells += '<i class="fut"></i>'; continue; }
+      const k = key(dt), d = byDate[k];
+      const v = d ? (d.tokensIn || 0) + (d.tokensOut || 0) : 0;
+      cells += `<i class="l${lv(v)}" title="${k} · ${fmtTok(v)} tokens · ${d ? (d.requests || 0) : 0} 次请求"></i>`;
+    }
+  }
   host.innerHTML = `
     <div class="usage-sum">
       <div class="u-row"><span>今日请求</span><b>${t.requests || 0}</b></div>
@@ -2341,7 +2359,11 @@ function renderStats() {
       <div class="u-row total"><span>累计 tokens</span><b>${fmtTok((tot.tokensIn || 0) + (tot.tokensOut || 0))}</b></div>
       <div class="u-row total"><span>累计请求</span><b>${tot.requests || 0}</b></div>
     </div>
-    <div class="usage-days">${bars}</div>`;
+    <div class="usage-cal"><div class="cal-inner">
+      <div class="cal-months">${months}</div>
+      <div class="cal-grid">${cells}</div>
+      <div class="cal-foot">少 <i style="background:#EBEDF0"></i><i style="background:#9BE9A8"></i><i style="background:#40C463"></i><i style="background:#30A14E"></i><i style="background:#216E39"></i> 多 · 近 26 周 · 悬停查看当日用量</div>
+    </div></div>`;
 }
 
 /* ---------- accounts ---------- */
