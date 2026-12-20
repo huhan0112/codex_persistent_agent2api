@@ -60,7 +60,7 @@ _sticky = {}  # session key -> account email
 _frozen = {}   # email -> {since, reason, probes, nextProbeAt}
 _usage = {}    # email -> {at, ok, error, allowed, limitReached, used5h, reset5hSec, usedWeek, resetWeekSec, plan}
 _warmup = {}   # email -> {at, ok, status, ms, model, tokens, error, used5h, reset5hSec, activated5h}
-WARMUP_MODEL = os.environ.get("WARMUP_MODEL", "gpt-6.3-astra")
+WARMUP_MODEL = os.environ.get("WARMUP_MODEL", "gpt-6-luna")
 PIN_FILE = pathlib.Path(__file__).with_name("pinned_account.json")
 _pinned = None  # email of the account that all requests must use (None = normal rotation)
 ORDER_FILE = pathlib.Path(__file__).with_name("order.json")

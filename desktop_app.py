@@ -1066,7 +1066,7 @@ class AppUI:
                 return
             self.warmup_busy.add(arg)
             self.invalidate(hwnd)
-            self.run_action("warmup", {"account": arg}, warmup_email=arg)
+            self.run_action("warmup", {"account": arg, "model": proxy.WARMUP_MODEL}, warmup_email=arg)
         elif kind == "refresh_pool":
             self.run_action("refresh", {})
         elif kind == "dismiss":

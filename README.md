@@ -140,7 +140,7 @@ python -m PyInstaller --noconfirm --clean --onefile --noconsole --name CodexPool
 | `OUTBOUND_PROXY` | `http://127.0.0.1:7890` | 同上 |
 | `PROXY_PORT` | `3070` | 同上 |
 | `PIN_PROBE_INTERVAL` | `60` | 固定账号冻结时后台探测间隔（秒） |
-| `WARMUP_MODEL` | `gpt-6.3-astra` | 5h 预热使用的模型 |
+| `WARMUP_MODEL` | `gpt-6-luna` | 5h 预热使用的模型（预热请求很小，luna 计费/耗额度更低） |
 
 ---
 
