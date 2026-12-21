@@ -141,6 +141,8 @@ def start_proxy_inprocess():
     proxy.load_pin()
     proxy.load_accounts(force=True)
     threading.Thread(target=proxy.usage_loop, daemon=True).start()
+    # background flusher for the persisted cumulative token stats
+    threading.Thread(target=proxy._stats_flush_loop, daemon=True).start()
     import http.server
     srv = http.server.ThreadingHTTPServer((proxy.LISTEN_HOST, proxy.LISTEN_PORT), proxy.Handler)
     srv.daemon_threads = True
@@ -283,6 +285,11 @@ def cleanup() -> None:
             _log("shutting down proxy server")
             PROXY_SERVER.shutdown()
             PROXY_SERVER.server_close()
+    except Exception:
+        pass
+    try:
+        # last chance to persist cumulative token stats before the process exits
+        proxy.stats_flush_sync()
     except Exception:
         pass
     _log("cleanup done")
@@ -1444,11 +1451,16 @@ class AppUI:
         # card 2: ok rate
         rate = s["okRate"]
         rcol = C_GREEN_D if rate >= 95 and s["evTotal"] else (C_AMBER if rate >= 80 else (C_RED if s["evTotal"] else C_MUTED))
-        cards.append(("请求成功率", f"{rate}", "%", "", f"{s['okEv']} / {s['evTotal']} 成功", rcol, C_MUTED, None))
+        cards.append(("请求成功率", f"{rate}", "%", "", f"{s['okEv']} / {s['evTotal']} 成功 · 近 {s['evTotal']} 条", rcol, C_MUTED, None))
         # card 3: avg
         cards.append(("平均耗时", fmt_ms(s["avg"]) if s["evTotal"] else "—", "", "", f"首字节 {fmt_ms(s['avgT']) if s['evTotal'] else '—'}", C_TEXT, C_MUTED, None))
-        # card 4: tokens
-        cards.append(("Token 用量", fmt_tok((s["tin"] + s["tout"]) if s["evTotal"] else None), "", "", f"缓存命中 {s['cacheRate']}%", C_TEXT, C_MUTED, None))
+        # card 4: tokens — cumulative, persisted in usage_stats.json (not the 250-event buffer)
+        us = st.get("usageStats") or {}
+        utot = us.get("total") or {}
+        cum = utot.get("tokensTotal")
+        if cum is None:
+            cum = (utot.get("tokensIn") or 0) + (utot.get("tokensOut") or 0)
+        cards.append(("累计 Token", fmt_tok(cum), "", "", f"缓存命中 {s['cacheRate']}%", C_TEXT, C_MUTED, None))
         for i, (label, val, small, _s, sub, vcol, _c, segs) in enumerate(cards):
             cx = x + i * (cw + gap)
             fill_round(dc, cx, y, cw, ch, C_PANEL, 12, border=C_LINE)
@@ -1623,7 +1635,11 @@ class AppUI:
         # ---- metrics
         mx = cols["met"]
         mw = cols["cm"] // 3
-        metrics = [(str(a.get("hits") or 0), "命中", C_TEXT), (str(a.get("ok") or 0), "成功", C_GREEN_D), (str(a.get("rot") or 0), "换号", C_AMBER_T)]
+        tu = a.get("tokensUsed") or {}
+        cum = tu.get("tokensTotal")
+        if cum is None:
+            cum = (tu.get("tokensIn") or 0) + (tu.get("tokensOut") or 0)
+        metrics = [(str(a.get("hits") or 0), "命中", C_TEXT), (fmt_tok(cum) if cum else "0", "累计", C_BLUE_D), (str(a.get("rot") or 0), "换号", C_AMBER_T)]
         for i, (num, lab, col) in enumerate(metrics):
             text(dc, num, mx + i * mw, cy - S(20), mw, S(20), col, F(12.5, True), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
             text(dc, lab, mx + i * mw, cy + S(2), mw, S(14), C_FAINT, F(9.5), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
@@ -1652,16 +1668,23 @@ class AppUI:
         today = us.get("today") or {}
         tot = us.get("total") or {}
         days = us.get("days") or []
-        rows = [("今日请求", str(today.get("requests") or 0)),
+        cum_total = tot.get("tokensTotal")
+        if cum_total is None:
+            cum_total = (tot.get("tokensIn") or 0) + (tot.get("tokensOut") or 0)
+        cum_today = today.get("tokensTotal")
+        if cum_today is None:
+            cum_today = (today.get("tokensIn") or 0) + (today.get("tokensOut") or 0)
+        rows = [("累计 tokens", fmt_tok(cum_total)),
+                ("今日 tokens", fmt_tok(cum_today)),
+                ("今日请求", str(today.get("requests") or 0)),
                 ("成功 / 失败", f"{today.get('ok') or 0} / {today.get('fail') or 0}"),
-                ("今日输入 / 输出", f"{fmt_tok(today.get('tokensIn'))} / {fmt_tok(today.get('tokensOut'))}"),
-                ("累计 tokens", fmt_tok((tot.get("tokensIn") or 0) + (tot.get("tokensOut") or 0)))]
+                ("累计请求", str(tot.get("requests") or 0))]
         ry = y + S(38)
         for label, val in rows:
             text(dc, label, x + S(16), ry, S(150), S(16), C_MUTED, F(10.5))
             text(dc, val, x + S(16), ry, S(190), S(16), C_TEXT2, F(11, True),
                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
-            ry += S(19)
+            ry += S(17)
         cx0 = x + S(230)
         cx1 = x + w - S(20)
         if not days:
@@ -1669,7 +1692,8 @@ class AppUI:
                  cx0, y + S(20), cx1 - cx0, h - S(36), C_FAINT, F(11),
                  DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
             return h
-        vals = [(d.get("tokensIn") or 0) + (d.get("tokensOut") or 0) for d in days]
+        vals = [(d.get("tokensTotal") if d.get("tokensTotal") is not None
+                 else (d.get("tokensIn") or 0) + (d.get("tokensOut") or 0)) for d in days]
         vmax = max(1, max(vals))
         today_key = time.strftime("%Y-%m-%d")
         base_y = y + h - S(22)
@@ -1733,7 +1757,7 @@ class AppUI:
         text(dc, "5h 余量", cols["q5"], y, cols["cq"], lbl_h, C_FAINT, fl)
         text(dc, "周余量", cols["qw"], y, cols["cq"], lbl_h, C_FAINT, fl)
         text(dc, "Token 到期", cols["tok"], y, cols["ct"], lbl_h, C_FAINT, fl, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
-        text(dc, "命中 / 成功 / 换号", cols["met"], y, cols["cm"], lbl_h, C_FAINT, fl, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+        text(dc, "命中 / 累计 / 换号", cols["met"], y, cols["cm"], lbl_h, C_FAINT, fl, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
         text(dc, "操作", cols["act"], y, cols["ca"], lbl_h, C_FAINT, fl)
         y += lbl_h + S(2)
         accs = sorted_accounts(st, self.list_sort)

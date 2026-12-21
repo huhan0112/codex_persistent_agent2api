@@ -10,11 +10,12 @@ Design:
 - Rotation: 401/402/403/429/5xx -> next account. 429 freezes the account; a background
   worker re-checks its quota every 5 minutes via /backend-api/wham/usage and keeps it
   frozen until quota is available again.
-- Dashboard: http://127.0.0.1:3070/  (JSON: /api/state , /api/order , /health , /v1/models)
+- Dashboard: http://127.0.0.1:3070/  (JSON: /api/state , /api/stats , /api/order , /health , /v1/models)
 - Consumption order: /api/order (GET view, POST set order list + mode rr|fill), persisted in order.json.
 Stdlib only.
 """
 import collections
+import atexit
 import base64
 import hashlib
 import http.client
@@ -43,7 +44,9 @@ PIN_PROBE_INTERVAL = int(os.environ.get("PIN_PROBE_INTERVAL", "60"))  # seconds:
 HOME = pathlib.Path(os.path.expanduser("~"))
 DB_PATH = HOME / ".agent2api" / "agent2api.db"
 NODE_DUMP = pathlib.Path(__file__).with_name("dump_accounts.js")
-VERSION = "1.5"
+VERSION = "1.6"
+# Windows: pythonw 无控制台，spawn 控制台程序(node.exe) 时如不指定 CREATE_NO_WINDOW 会弹出黑色控制台窗口闪烁
+NODE_SPAWN_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 STARTED_AT = time.time()
 
@@ -81,6 +84,9 @@ _logged_keys = False
 # ---------------------------------------------------------------- usage stats (persisted per day)
 STATS_FILE = pathlib.Path(__file__).with_name("usage_stats.json")
 STATS_KEEP_DAYS = 180
+# Flush cadence. pool.py stops the proxy with TerminateProcess on Windows, which skips
+# atexit handlers, so the interval is also the worst-case loss window.
+STATS_FLUSH_INTERVAL = 5
 _stats_lock = threading.Lock()
 _stats_dirty = False
 _stats_flush_started = False
@@ -92,7 +98,24 @@ def _new_day_stats():
             "durMs": 0.0, "bytes": 0, "byModel": {}, "byAccount": {}}
 
 
+def _new_sub_stats():
+    """Per-model / per-account bucket. tokensTotal = input+output (cache reads are counted inside input)."""
+    return {"requests": 0, "ok": 0, "tokensIn": 0, "tokensOut": 0, "tokensCached": 0, "tokensTotal": 0}
+
+
 _stats = {"days": {}, "total": _new_day_stats()}
+
+
+def _norm_sub(v):
+    """Normalize a per-model/per-account bucket (old files lack tokensTotal; derive it)."""
+    b = _new_sub_stats()
+    if isinstance(v, dict):
+        for k in b:
+            if k in v and isinstance(v[k], (int, float)):
+                b[k] = v[k]
+    if not b["tokensTotal"]:
+        b["tokensTotal"] = int(b["tokensIn"]) + int(b["tokensOut"])
+    return b
 
 
 def stats_load():
@@ -117,11 +140,20 @@ def stats_load():
                         base[kk] = vv
                 for sub in ("byModel", "byAccount"):
                     if isinstance(v.get(sub), dict):
-                        base[sub] = v[sub]
+                        base[sub] = {str(sk): _norm_sub(sv) for sk, sv in v[sub].items()}
                 days[str(k)[:10]] = base
         total = data.get("total") if isinstance(data, dict) else None
         if not isinstance(total, dict):
             total = _new_day_stats()
+        else:
+            norm = _new_day_stats()
+            for kk, vv in total.items():
+                if kk in norm and not isinstance(norm[kk], dict):
+                    norm[kk] = vv
+            for sub in ("byModel", "byAccount"):
+                if isinstance(total.get(sub), dict):
+                    norm[sub] = {str(sk): _norm_sub(sv) for sk, sv in total[sub].items()}
+            total = norm
         _stats = {"days": days, "total": total}
         _stats_dirty = False
 
@@ -130,25 +162,30 @@ def _bump(bucket, ev, ok):
     tok = ev.get("tokens") or {}
     tin = int(tok.get("input") or 0)
     tout = int(tok.get("output") or 0)
+    tcached = int(tok.get("cached") or 0)
     bucket["requests"] += 1
     bucket["ok"] += ok
     bucket["fail"] += 1 - ok
     bucket["warmup"] += 1 if ev.get("warmup") else 0
     bucket["tokensIn"] += tin
     bucket["tokensOut"] += tout
-    bucket["tokensCached"] += int(tok.get("cached") or 0)
+    bucket["tokensCached"] += tcached
     bucket["durMs"] += float(ev.get("durMs") or 0)
     bucket["bytes"] += int(ev.get("bytes") or 0)
-    m = bucket["byModel"].setdefault(str(ev.get("model") or "?"), {"requests": 0, "ok": 0, "tokensIn": 0, "tokensOut": 0})
+    m = bucket["byModel"].setdefault(str(ev.get("model") or "?"), _new_sub_stats())
     m["requests"] += 1
     m["ok"] += ok
     m["tokensIn"] += tin
     m["tokensOut"] += tout
-    a = bucket["byAccount"].setdefault(str(ev.get("account") or "-"), {"requests": 0, "ok": 0, "tokensIn": 0, "tokensOut": 0})
+    m["tokensCached"] += tcached
+    m["tokensTotal"] += tin + tout
+    a = bucket["byAccount"].setdefault(str(ev.get("account") or "-"), _new_sub_stats())
     a["requests"] += 1
     a["ok"] += ok
     a["tokensIn"] += tin
     a["tokensOut"] += tout
+    a["tokensCached"] += tcached
+    a["tokensTotal"] += tin + tout
 
 
 def _record_stats(ev):
@@ -170,23 +207,29 @@ def _record_stats(ev):
             pass
 
 
-def _stats_flush_loop():
+def _stats_flush_now():
+    """Write the stats snapshot to disk immediately (used on shutdown and by /api/stats/flush)."""
     global _stats_dirty
+    with _stats_lock:
+        if not _stats_dirty and STATS_FILE.exists():
+            return False
+        days = sorted(_stats["days"])
+        if len(days) > STATS_KEEP_DAYS:
+            for d in days[:-STATS_KEEP_DAYS]:
+                _stats["days"].pop(d, None)
+        snap = json.dumps(_stats, ensure_ascii=False)
+        _stats_dirty = False
+    tmp = STATS_FILE.with_suffix(".json.tmp")
+    tmp.write_text(snap, encoding="utf-8")
+    os.replace(str(tmp), str(STATS_FILE))
+    return True
+
+
+def _stats_flush_loop():
     while True:
-        time.sleep(15)
+        time.sleep(STATS_FLUSH_INTERVAL)
         try:
-            with _stats_lock:
-                if not _stats_dirty:
-                    continue
-                days = sorted(_stats["days"])
-                if len(days) > STATS_KEEP_DAYS:
-                    for d in days[:-STATS_KEEP_DAYS]:
-                        _stats["days"].pop(d, None)
-                snap = json.dumps(_stats, ensure_ascii=False)
-                _stats_dirty = False
-            tmp = STATS_FILE.with_suffix(".json.tmp")
-            tmp.write_text(snap, encoding="utf-8")
-            os.replace(str(tmp), str(STATS_FILE))
+            _stats_flush_now()
         except Exception as e:
             try:
                 log(f"usage_stats flush failed: {type(e).__name__}: {e}")
@@ -194,17 +237,40 @@ def _stats_flush_loop():
                 pass
 
 
+def stats_flush_sync():
+    """Flush with error swallowing, for shutdown paths."""
+    try:
+        if _stats_flush_now():
+            log(f"usage_stats flushed to {STATS_FILE.name}")
+    except Exception as e:
+        try:
+            log(f"usage_stats final flush failed: {type(e).__name__}: {e}")
+        except Exception:
+            pass
+
+
+def _with_total(bucket):
+    """Copy a day/total bucket and add the derived cumulative token field."""
+    row = dict(bucket)
+    row["tokensTotal"] = int(row.get("tokensIn") or 0) + int(row.get("tokensOut") or 0)
+    return row
+
+
 def usage_stats_view():
+    """Persisted cumulative usage: today / per-day series / all-time total (+ per-account totals)."""
     today = time.strftime("%Y-%m-%d")
     with _stats_lock:
         names = sorted(_stats["days"])[-14:]
         days = []
         for d in names:
-            row = {"date": d}
-            row.update(_stats["days"][d])
+            row = _with_total(_stats["days"][d])
+            row["date"] = d
             days.append(row)
-        return {"today": dict(_stats["days"].get(today) or _new_day_stats()),
-                "days": days, "total": dict(_stats["total"])}
+        total = _with_total(_stats["total"])
+        return {"today": _with_total(_stats["days"].get(today) or _new_day_stats()),
+                "days": days, "total": total,
+                "accountTotals": {k: dict(v) for k, v in (_stats["total"].get("byAccount") or {}).items()},
+                "modelTotals": {k: dict(v) for k, v in (_stats["total"].get("byModel") or {}).items()}}
 
 
 
@@ -259,7 +325,8 @@ def load_accounts(force=False):
             json.dump(rows, f)
             tmp = f.name
         env = dict(os.environ, RAW_ROWS_FILE=tmp)
-        out = subprocess.run(["node", str(NODE_DUMP)], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=30)
+        out = subprocess.run(["node", str(NODE_DUMP)], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=30,
+                             creationflags=NODE_SPAWN_FLAGS)
         os.unlink(tmp)
         if out.returncode != 0:
             _accounts_error = "解密输出失败: " + out.stderr.strip()[:200]
@@ -305,7 +372,8 @@ def load_accounts(force=False):
                     tmp = f.name
                 out2 = subprocess.run(["node", str(NODE_DUMP)], capture_output=True, text=True,
                                       encoding="utf-8", errors="replace",
-                                      env=dict(os.environ, RAW_ROWS_FILE=tmp), timeout=30)
+                                      env=dict(os.environ, RAW_ROWS_FILE=tmp), timeout=30,
+                                      creationflags=NODE_SPAWN_FLAGS)
                 os.unlink(tmp)
                 for a in json.loads(out2.stdout or "[]"):
                     em = a.get("email")
@@ -357,7 +425,7 @@ def _public_account(a, now):
 
 def refresh_pool(probe=True, unfreeze=False):
     """强制重读 agent2api.db（拿到重新登录后的新 token），清理过期/换 token 账号的残留状态，并重新探测额度。"""
-    global _rr, _sticky, _last_refresh_at
+    global _rr, _sticky, _last_refresh_at, _pinned
     with _lock:
         before = {a["email"]: (a.get("accessToken"), a.get("expiresAt")) for a in _accounts}
     load_accounts(force=True)
@@ -1132,6 +1200,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_html(DASHBOARD_HTML)
         elif path == "/api/state":
             self._send_json(200, self._state())
+        elif path == "/api/stats":
+            v = usage_stats_view()
+            v["ok"] = True
+            v["file"] = str(STATS_FILE)
+            v["keepDays"] = STATS_KEEP_DAYS
+            self._send_json(200, v)
+        elif path == "/api/stats/flush":
+            wrote = _stats_flush_now()
+            self._send_json(200, {"ok": True, "wrote": wrote, "file": str(STATS_FILE),
+                                  "at": time.time()})
         elif path == "/api/refresh":
             self._handle_refresh()
         elif path == "/api/warmup":
@@ -1308,6 +1386,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             order_saved = list(_order)
             meta = {"total": _accounts_meta.get("total", 0), "expired": list(_accounts_meta.get("expired") or []), "relogin": list(_accounts_meta.get("relogin") or []), "dualHold": list(_accounts_meta.get("dualHold") or [])}
         accounts = []
+        with _stats_lock:
+            acct_totals = {k: dict(v) for k, v in (_stats["total"].get("byAccount") or {}).items()}
         for a in accs:
             em = a["email"]
             st = astats.get(em, {})
@@ -1319,6 +1399,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "expiresInSec": (int(a["expiresAt"] / 1000 - now) if a.get("expiresAt") else None),
                 "hits": st.get("hits", 0), "ok": st.get("ok", 0), "rot": st.get("rot", 0), "err": st.get("err", 0),
                 "last_status": st.get("last_status"), "last_ms": st.get("last_ms"), "last_ts": st.get("last_ts"),
+                "tokensUsed": acct_totals.get(em),
                 "sticky": em in sticky.values(),
                 "frozen": bool(fr),
                 "frozenSinceSec": (int(now - fr["since"]) if fr else None),
@@ -1355,6 +1436,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         global _logged_keys
         path = self.path.split("?", 1)[0].rstrip("/")
+        if path == "/api/stats/flush":
+            self._read_body()
+            wrote = _stats_flush_now()
+            self._send_json(200, {"ok": True, "wrote": wrote, "file": str(STATS_FILE),
+                                  "at": time.time()})
+            return
         if path == "/api/refresh":
             self._read_body()
             self._handle_refresh()
@@ -1780,6 +1867,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   .u-row{display:flex;justify-content:space-between;align-items:baseline;font-size:12.5px;color:var(--muted)}
   .u-row b{color:var(--text);font-weight:500;font-family:var(--mono);font-variant-numeric:tabular-nums}
   .u-row.total{border-top:1px dashed var(--line-soft);padding-top:7px;margin-top:2px}
+  .u-row.big{font-size:13.5px;color:var(--text)}
+  .u-row.big b{font-size:16px;font-weight:600;color:#1D4ED8}
+  .u-row.sub{font-size:11.5px;color:var(--faint);padding-left:10px}
+  .u-row .mono{font-family:var(--mono)}
   .usage-cal{background:#FFFFFF;border:1px solid var(--line-soft);border-radius:var(--radius);padding:14px 16px 10px;box-shadow:var(--shadow);overflow-x:auto}
   .cal-inner{min-width:max-content}
   .cal-months{display:grid;grid-auto-flow:column;grid-auto-columns:14px;font-size:10px;color:var(--muted);height:13px;margin-bottom:3px;white-space:nowrap}
@@ -2278,13 +2369,26 @@ function calcStats() {
   const okEv = evs.filter(e => e.status === 200).length;
   const avg = evs.length ? evs.reduce((s, e) => s + (e.durMs || 0), 0) / evs.length : 0;
   const avgT = evs.length ? evs.reduce((s, e) => s + (e.ttfbMs || 0), 0) / evs.length : 0;
-  let tin = 0, tout = 0, cache = 0, bytes = 0;
-  evs.forEach(e => { if (e.tokens) { tin += e.tokens.input || 0; tout += e.tokens.output || 0; cache += e.tokens.cached || 0; } bytes += e.bytes || 0; });
-  const cacheRate = tin ? Math.round(cache / tin * 1000) / 10 : 0;
-  return { usable: accs.length - frozen, total: accs.length, frozen, okEv, evTotal: evs.length, okRate: evs.length ? Math.round(okEv / evs.length * 100) : 0, avg, avgT, tin, tout, cache, cacheRate, bytes };
+  return { usable: accs.length - frozen, total: accs.length, frozen, okEv, evTotal: evs.length, okRate: evs.length ? Math.round(okEv / evs.length * 100) : 0, avg, avgT };
+}
+/* Cumulative token usage comes from the proxy's persisted usage_stats.json,
+   NOT from the in-memory event buffer (which only holds the last 250 requests and resets on restart). */
+function cumStats() {
+  const s = state.usageStats || {};
+  const tot = s.total || {}, td = s.today || {};
+  const tin = tot.tokensIn || 0, tout = tot.tokensOut || 0;
+  const cached = tot.tokensCached || 0;
+  return {
+    total: tot.tokensTotal != null ? tot.tokensTotal : tin + tout,
+    today: td.tokensTotal != null ? td.tokensTotal : (td.tokensIn || 0) + (td.tokensOut || 0),
+    requests: tot.requests || 0, todayRequests: td.requests || 0,
+    cacheRate: tin ? Math.round(cached / tin * 1000) / 10 : 0,
+    days: (s.days || []).length,
+  };
 }
 function renderKpis() {
   const st = calcStats();
+  const cs = cumStats();
   const pinned = state.pinned ? state.accounts.find(a => a.email === state.pinned) : null;
   const pu = pinned && pinned.usage || {};
   const prem = remain(pu.used5h);
@@ -2306,7 +2410,7 @@ function renderKpis() {
     <div class="kpi">
       <div class="k-label">${icon('activity')}请求成功率</div>
       <div class="k-val" style="color:${st.okRate >= 95 ? '#15803D' : st.okRate >= 80 ? '#D97706' : '#DC2626'}">${st.okRate}<small>%</small></div>
-      <div class="k-sub"><b>${st.okEv}</b> / ${st.evTotal} 成功</div>
+      <div class="k-sub"><b>${st.okEv}</b> / ${st.evTotal} 成功 · 近 ${st.evTotal} 条</div>
     </div>
     <div class="kpi">
       <div class="k-label">${icon('clock')}平均耗时</div>
@@ -2314,9 +2418,9 @@ function renderKpis() {
       <div class="k-sub">首字节 <b>${fmtMs(st.avgT)}</b></div>
     </div>
     <div class="kpi">
-      <div class="k-label">${icon('coins')}Token 用量</div>
-      <div class="k-val">${fmtTok(st.tin + st.tout)}</div>
-      <div class="k-sub">缓存命中 <b>${st.cacheRate}%</b></div>
+      <div class="k-label">${icon('coins')}累计 Token</div>
+      <div class="k-val">${fmtTok(cs.total)}</div>
+      <div class="k-sub">今日 <b>${fmtTok(cs.today)}</b> · 缓存命中 <b>${cs.cacheRate}%</b></div>
     </div>`;
 }
 
@@ -2332,7 +2436,7 @@ function renderStats() {
   days.forEach(d => { byDate[d.date] = d; });
   const today = new Date(); today.setHours(12, 0, 0, 0);
   const start = new Date(today); start.setDate(start.getDate() - start.getDay() - 25 * 7); // Sunday, 26 weeks ago
-  const vmax = Math.max(1, ...days.map(d => (d.tokensIn || 0) + (d.tokensOut || 0)));
+  const vmax = Math.max(1, ...days.map(d => d.tokensTotal != null ? d.tokensTotal : (d.tokensIn || 0) + (d.tokensOut || 0)));
   const lv = v => v <= 0 ? 0 : v <= vmax * 0.25 ? 1 : v <= vmax * 0.5 ? 2 : v <= vmax * 0.75 ? 3 : 4;
   const MON = ['1月','2月','3月','4月','5月','6月','7月','8月','9月','10月','11月','12月'];
   let months = '', cells = '', prevM = -1;
@@ -2345,19 +2449,31 @@ function renderStats() {
       const dt = new Date(col); dt.setDate(col.getDate() + r);
       if (dt > today) { cells += '<i class="fut"></i>'; continue; }
       const k = key(dt), d = byDate[k];
-      const v = d ? (d.tokensIn || 0) + (d.tokensOut || 0) : 0;
+      const v = d ? (d.tokensTotal != null ? d.tokensTotal : (d.tokensIn || 0) + (d.tokensOut || 0)) : 0;
       cells += `<i class="l${lv(v)}" title="${k} · ${fmtTok(v)} tokens · ${d ? (d.requests || 0) : 0} 次请求"></i>`;
     }
   }
+  const totTok = tot.tokensTotal != null ? tot.tokensTotal : (tot.tokensIn || 0) + (tot.tokensOut || 0);
+  const todayTok = t.tokensTotal != null ? t.tokensTotal : (t.tokensIn || 0) + (t.tokensOut || 0);
+  const mTot = s.modelTotals || {};
+  const modelRows = Object.keys(mTot)
+    .map(k => ({ k, v: mTot[k] || {} }))
+    .sort((a, b) => (b.v.tokensTotal || 0) - (a.v.tokensTotal || 0))
+    .slice(0, 5)
+    .map(({ k, v }) => `<div class="u-row sub"><span class="mono">${esc(k)}</span><b>${fmtTok(v.tokensTotal || 0)}</b></div>`)
+    .join('');
   host.innerHTML = `
     <div class="usage-sum">
+      <div class="u-row big"><span>累计 tokens</span><b>${fmtTok(totTok)}</b></div>
+      <div class="u-row"><span>今日 tokens</span><b>${fmtTok(todayTok)}</b></div>
       <div class="u-row"><span>今日请求</span><b>${t.requests || 0}</b></div>
       <div class="u-row"><span>成功 / 失败</span><b>${t.ok || 0} / ${t.fail || 0}</b></div>
       <div class="u-row"><span>今日输入</span><b>${fmtTok(t.tokensIn || 0)}</b></div>
       <div class="u-row"><span>今日输出</span><b>${fmtTok(t.tokensOut || 0)}</b></div>
       <div class="u-row"><span>缓存命中</span><b>${fmtTok(t.tokensCached || 0)}</b></div>
-      <div class="u-row total"><span>累计 tokens</span><b>${fmtTok((tot.tokensIn || 0) + (tot.tokensOut || 0))}</b></div>
+      <div class="u-row total"><span>累计输入 / 输出</span><b>${fmtTok(tot.tokensIn || 0)} / ${fmtTok(tot.tokensOut || 0)}</b></div>
       <div class="u-row total"><span>累计请求</span><b>${tot.requests || 0}</b></div>
+      ${modelRows ? `<div class="u-row total"><span>按模型累计</span><b></b></div>${modelRows}` : ''}
     </div>
     <div class="usage-cal"><div class="cal-inner">
       <div class="cal-months">${months}</div>
@@ -2483,6 +2599,11 @@ function renderAccounts() {
     const busy = warmupBusy.has(a.email);
     const tags = [];
     if (isPinned) tags.push(`<span class="chip blue">${icon('pin','ic')}固定消耗</span>`);
+    const tu = a.tokensUsed;
+    if (tu && (tu.tokensTotal || tu.tokensIn)) {
+      const tt = tu.tokensTotal != null ? tu.tokensTotal : (tu.tokensIn || 0) + (tu.tokensOut || 0);
+      tags.push(`<span class="tag accent" title="本机持久化累计 · ${tu.requests || 0} 次请求 · 输入 ${fmtTok(tu.tokensIn || 0)} / 输出 ${fmtTok(tu.tokensOut || 0)} · 缓存 ${fmtTok(tu.tokensCached || 0)}">${icon('coins','ic')}累计 ${fmtTok(tt)}</span>`);
+    }
     if (sticky) tags.push(`<span class="tag violet">粘性会话</span>`);
     if (wm && wm.ok) tags.push(`<span class="tag violet" title="已预热 · ${wm.startedNow ? '本次开始计时' : '原窗口计时中'} · ${remain(wm.used5h) ?? '-'}% 余量">${icon('flame','ic')}已预热 ${fmtTime(wm.at)}</span>`);
     else if (wm && !wm.ok) tags.push(`<span class="tag amber" title="${esc(wm.error || '预热失败')}">${icon('flame','ic')}预热失败 ${fmtTime(wm.at)}</span>`);
@@ -2744,8 +2865,21 @@ if __name__ == "__main__":
           f"egress_proxy={OUTBOUND_PROXY}; usage_interval={USAGE_INTERVAL}s; freeze_probe={FREEZE_PROBE_INTERVAL}s)", flush=True)
     load_order()
     load_pin()
+    stats_load()
     load_accounts(force=True)
     threading.Thread(target=usage_loop, daemon=True).start()
-    srv = http.server.ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
+    threading.Thread(target=_stats_flush_loop, daemon=True).start()
+    atexit.register(stats_flush_sync)
+    try:
+        srv = http.server.ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
+    except OSError as e:
+        log(f"listen failed on {LISTEN_HOST}:{LISTEN_PORT}: {e}")
+        stats_flush_sync()
+        raise
     srv.daemon_threads = True
-    srv.serve_forever()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stats_flush_sync()

@@ -51,7 +51,7 @@
 | `README.md` | 本文档 |
 
 运行后会生成（均已被 `.gitignore` 忽略）：
-`pool.log`、`proxy.log`、`agent2api-watchdog.log`、`pinned_account.json`（固定账号）、`order.json`（自定义顺位）、`usage_stats.json`（历史 Token 用量统计）。
+`pool.log`、`proxy.log`、`agent2api-watchdog.log`、`pinned_account.json`（固定账号）、`order.json`（自定义顺位）、`usage_stats.json`（**累计** Token 用量统计：总计 / 按天 / 按模型 / 按账号，本机持久化）。
 
 ---
 
@@ -291,6 +291,7 @@ curl -X POST http://127.0.0.1:3070/api/refresh
 
 ## 11. 版本
 
+- **v1.6**：Token 计数改为**累计口径**并本地化保存。`usage_stats.json` 的每个按天/总计/按模型/按账号桶新增 `tokensTotal`（= 输入 + 输出，缓存读取已含在输入内）；`/api/state` 的 `usageStats` 增加 `accountTotals` / `modelTotals`，账号条目增加 `tokensUsed`；新增 `GET /api/stats`（累计视图，含文件路径与保留天数）与 `POST /api/stats/flush`（立即落盘）。看板 KPI 的「Token 用量」改为读持久化累计值（原来读最近 250 条内存事件、重启即归零），统计卡增加累计输入/输出与按模型累计，号池行增加「累计」标签，桌面 App 的指标列「成功」改为「累计」。落盘改为 5s 节拍并在退出/监听失败时同步 flush；`proxy.py` 单独运行时补上此前遗漏的 `stats_load()`（桌面 App 一直有调，源码直跑则每次从零开始）。
 - **v1.5**：新增桌面 App `desktop_app.py`（原生 Win32 + GDI+ 抗锯齿，单窗口看板 + 进程内代理 + Agent2API 守护，单实例互斥，可 PyInstaller 打包成 `CodexPool.exe`）；新增 **历史 Token 用量统计**（按天持久化 `usage_stats.json`，保留 180 天，`/api/state` 返回 `usageStats`，网页版与桌面 App 都有统计卡）；`proxy.py` 修复 frozen exe 下 node 输出 GBK 解码崩溃。
 - **v1.4**：`/api/order` 消耗顺位接口与看板顺位编辑（▲▼ / 点击 `#n` 输入 / 轮询-顺位模式切换）；`/api/pin` 固定账号 + 冻结兜底 + 60s 恢复切回；`/api/warmup` 5h 预热；`/api/refresh` 刷新号池；白底看板；`pool.py` 统一守护支持跨机自动探测与 `config.json`。
 - **v1.3**：固定账号、5h 预热、剩余额度口径、刷新接口。
